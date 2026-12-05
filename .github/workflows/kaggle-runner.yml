@@ -1,31 +1,45 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Security-Hardened Single-Notebook Kaggle Runner for Grimm67123/apex-kaggle
+# Security-Hardened Kaggle Runner for Grimm67123/apex-kaggle
 #
-# Access & Control Invariants:
+# Invariants & Anti-Ban / Anti-Leak Safeguards:
 #   1. Triggered strictly via manual workflow_dispatch by repository owner only.
-#   2. Hardcoded target notebook: grimm67123/apex-inference-v1 (is_private: true).
-#   3. Hardcoded single optional input dataset: grimm67123/apex-kaggle-inputs (isPrivate: true).
-#   4. Additive-only operations (push new notebook/dataset version, poll status, fetch output).
-#      ZERO deletion flags or history-removal API calls are ever permitted.
-#   5. Zero-leak guarantee: all GitHub/Kaggle credentials and credentialed URLs are masked and
-#      scrubbed before stdout logging or artifact upload; raw source files and binaries are
-#      stripped before artifact upload since this repository and its logs/artifacts are public.
+#   2. Global non-canceling concurrency lock prevents parallel GPU quota exhaustion if dispatch key leaks.
+#   3. Notebook allowlist strictly locked to TWO private notebooks:
+#        - grimm67123/apex-testingandverification-for-agents (agent testing/verification default)
+#        - grimm67123/apex-inference-v1 (production/final benchmark notebook)
+#      Notebook pushes are strictly additive (NEVER deletes notebook version history).
+#   4. Datasets: full create / additive version / private-only delete scoped strictly to grimm67123/*.
+#      Everything created or modified (notebooks + datasets) is FORCED PRIVATE ALWAYS.
+#   5. Strict TPU ban: enable_tpu=false hardcoded, no TPU accelerator option, pre-push scan blocks TPU APIs.
+#   6. Pre-push policy/anti-ban scanner blocks crypto-mining, tunnels/proxies, port scans, exfiltration,
+#      literal credentials, and third-party vendored code inside notebooks or staged dataset files.
+#   7. Public log & artifact sanitization: scrubs all secrets/tokens/auth URLs and strips source/binaries.
 
-name: Kaggle Single-Notebook Runner (apex-inference-v1)
+name: Kaggle Hardened Private Runner
 
 on:
   workflow_dispatch:
     inputs:
       action:
-        description: "Operation on locked notebook grimm67123/apex-inference-v1"
+        description: "Kaggle operation (locked private notebooks + private datasets)"
         type: choice
         required: true
         default: "push_and_run"
         options:
           - push_and_run
-          - push_inputs_only
           - status
           - fetch_output
+          - dataset_create_or_update
+          - dataset_delete
+          - dataset_status
+      target_notebook:
+        description: "Locked target Kaggle notebook (always private, no version deletion)"
+        type: choice
+        required: true
+        default: "apex-testingandverification-for-agents"
+        options:
+          - apex-testingandverification-for-agents
+          - apex-inference-v1
       apex_ref:
         description: "Branch, tag, or commit SHA in private Grimm67123/apex"
         type: string
@@ -35,24 +49,34 @@ on:
         description: "Notebook path under kaggle/ inside private Grimm67123/apex"
         type: string
         required: false
-        default: "kaggle/apex_inference_v1.ipynb"
+        default: "kaggle/apex_testingandverification_for_agents.ipynb"
+      dataset_name:
+        description: "Private Kaggle dataset name under grimm67123/ ([a-z0-9-]{4,50})"
+        type: string
+        required: false
+        default: "apex-kaggle-inputs"
+      confirm_delete_dataset:
+        description: "Required for dataset_delete: must exactly match dataset_name"
+        type: string
+        required: false
+        default: ""
       inputs_relpath:
-        description: "Optional inputs folder under kaggle/inputs inside private Grimm67123/apex"
+        description: "Optional input directory under kaggle/inputs inside private Grimm67123/apex"
         type: string
         required: false
         default: ""
       bundle_source_tarball:
-        description: "Include non-.git source tarball apex_src.tar.gz inside private Kaggle input dataset"
+        description: "Include non-.git source tarball apex_src.tar.gz inside private dataset"
         type: boolean
         required: false
         default: true
       attach_inputs_dataset:
-        description: "Attach private dataset grimm67123/apex-kaggle-inputs to notebook metadata"
+        description: "Attach private dataset grimm67123/<dataset_name> to notebook run"
         type: boolean
         required: false
         default: true
       accelerator:
-        description: "Kaggle compute accelerator"
+        description: "Allowed compute accelerator (TPUs strictly prohibited)"
         type: choice
         required: false
         default: "NvidiaTeslaT4"
@@ -66,7 +90,7 @@ on:
         required: false
         default: true
       wait_timeout_minutes:
-        description: "Max poll wait (0 = fire and return; clamped 0..140 min)"
+        description: "Max poll wait (0 = push and return; clamped 0..135 min)"
         type: string
         required: false
         default: "135"
@@ -80,14 +104,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: locked-kaggle-grimm67123-apex-inference-v1
+  group: locked-kaggle-grimm67123-global
   cancel-in-progress: false
 
 jobs:
-  kaggle-locked-runner:
-    name: Locked Kaggle Runner (${{ inputs.action || 'push_and_run' }})
+  kaggle-hardened-runner:
+    name: Hardened Kaggle (${{ inputs.action || 'push_and_run' }} -> ${{ inputs.target_notebook || 'apex-testingandverification-for-agents' }})
     runs-on: ubuntu-latest
-    timeout-minutes: 155
+    timeout-minutes: 150
     if: github.repository == 'Grimm67123/apex-kaggle' && github.actor == github.repository_owner
 
     steps:
@@ -96,8 +120,11 @@ jobs:
         shell: python
         env:
           IN_ACTION: ${{ inputs.action }}
+          IN_TARGET_NB: ${{ inputs.target_notebook }}
           IN_REF: ${{ inputs.apex_ref }}
           IN_NB_PATH: ${{ inputs.notebook_relpath }}
+          IN_DS_NAME: ${{ inputs.dataset_name }}
+          IN_CONFIRM_DEL: ${{ inputs.confirm_delete_dataset }}
           IN_INP_PATH: ${{ inputs.inputs_relpath }}
           IN_ACCEL: ${{ inputs.accelerator }}
           IN_WAIT: ${{ inputs.wait_timeout_minutes }}
@@ -109,7 +136,6 @@ jobs:
         run: |
           import os, re, sys
 
-          # Reinforce runner masking on every credential string
           for env_name in ("S_KUSER", "S_KKEY", "S_KTOK", "S_PAT"):
               v = os.environ.get(env_name, "")
               if v:
@@ -117,17 +143,43 @@ jobs:
                       if part:
                           print(f"::add-mask::{part}")
 
+          allowed_actions = {
+              "push_and_run",
+              "status",
+              "fetch_output",
+              "dataset_create_or_update",
+              "dataset_delete",
+              "dataset_status",
+          }
           action = (os.environ.get("IN_ACTION") or "push_and_run").strip()
-          if action not in {"push_and_run", "push_inputs_only", "status", "fetch_output"}:
+          if action not in allowed_actions:
               raise SystemExit(f"Rejected invalid action: {action!r}")
 
+          target_nb = (os.environ.get("IN_TARGET_NB") or "apex-testingandverification-for-agents").strip()
+          if target_nb not in {"apex-testingandverification-for-agents", "apex-inference-v1"}:
+              raise SystemExit("Rejected target_notebook: outside immutable 2-notebook allowlist.")
+
           apex_ref = (os.environ.get("IN_REF") or "main").strip()
-          if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", apex_ref) or ".." in apex_ref or "//" in apex_ref or apex_ref.startswith(("-", ".", "/")) or apex_ref.endswith(("/", ".lock")):
+          if (
+              not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", apex_ref)
+              or ".." in apex_ref
+              or "//" in apex_ref
+              or apex_ref.startswith(("-", ".", "/"))
+              or apex_ref.endswith(("/", ".lock"))
+          ):
               raise SystemExit("Rejected invalid apex_ref format.")
 
-          nb_path = (os.environ.get("IN_NB_PATH") or "kaggle/apex_inference_v1.ipynb").strip().replace("\\", "/")
+          nb_path = (os.environ.get("IN_NB_PATH") or "kaggle/apex_testingandverification_for_agents.ipynb").strip().replace("\\", "/")
           if ".." in nb_path or not re.fullmatch(r"kaggle/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\.ipynb", nb_path):
               raise SystemExit("Rejected notebook_relpath: must stay cleanly under kaggle/*.ipynb.")
+
+          ds_name = (os.environ.get("IN_DS_NAME") or "apex-kaggle-inputs").strip().lower()
+          if not re.fullmatch(r"[a-z0-9][a-z0-9-]{2,48}[a-z0-9]", ds_name) or "--" in ds_name:
+              raise SystemExit("Rejected dataset_name: must match ^[a-z0-9][a-z0-9-]{2,48}[a-z0-9]$ without '--'.")
+
+          confirm_del = (os.environ.get("IN_CONFIRM_DEL") or "").strip().lower()
+          if action == "dataset_delete" and confirm_del != ds_name:
+              raise SystemExit("Rejected dataset_delete: confirm_delete_dataset must exactly equal dataset_name.")
 
           inp_path = (os.environ.get("IN_INP_PATH") or "").strip().replace("\\", "/")
           if inp_path:
@@ -135,19 +187,19 @@ jobs:
                   raise SystemExit("Rejected inputs_relpath: must stay cleanly under kaggle/inputs.")
 
           accel = (os.environ.get("IN_ACCEL") or "NvidiaTeslaT4").strip()
-          if accel not in {"NvidiaTeslaT4", "NvidiaP100", "None"}:
-              raise SystemExit("Rejected accelerator choice.")
+          if "tpu" in accel.lower() or accel not in {"NvidiaTeslaT4", "NvidiaP100", "None"}:
+              raise SystemExit("Security lock: TPUs are strictly prohibited; choose NvidiaTeslaT4, NvidiaP100, or None.")
 
           wait_raw = (os.environ.get("IN_WAIT") or "135").strip()
           if not re.fullmatch(r"\d{1,3}", wait_raw):
-              raise SystemExit("Rejected wait_timeout_minutes: must be integer 0..140.")
-          wait_min = min(140, max(0, int(wait_raw)))
+              raise SystemExit("Rejected wait_timeout_minutes: must be integer 0..135.")
+          wait_min = min(135, max(0, int(wait_raw)))
 
           run_label = (os.environ.get("IN_LABEL") or "apex-run").strip()
           if not re.fullmatch(r"[A-Za-z0-9._:-]{1,48}", run_label):
               raise SystemExit("Rejected run_label: allowed [A-Za-z0-9._:-]{1,48}.")
 
-          needs_priv = "true" if action in {"push_and_run", "push_inputs_only"} else "false"
+          needs_priv = "true" if action in {"push_and_run", "dataset_create_or_update"} else "false"
           if needs_priv == "true" and not (os.environ.get("S_PAT") or "").strip():
               raise SystemExit("Missing required PRIVATE_REPO_PAT secret for private checkout.")
 
@@ -161,14 +213,16 @@ jobs:
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
               gh_out.write(f"action={action}\n")
+              gh_out.write(f"target_notebook={target_nb}\n")
               gh_out.write(f"apex_ref={apex_ref}\n")
               gh_out.write(f"notebook_relpath={nb_path}\n")
+              gh_out.write(f"dataset_name={ds_name}\n")
               gh_out.write(f"inputs_relpath={inp_path}\n")
               gh_out.write(f"accelerator={accel}\n")
               gh_out.write(f"wait_min={wait_min}\n")
               gh_out.write(f"run_label={run_label}\n")
               gh_out.write(f"needs_priv={needs_priv}\n")
-          print(f"[LOCKED-VALIDATOR] action={action} ref={apex_ref} accel={accel} wait_min={wait_min} label={run_label}")
+          print(f"[LOCKED-VALIDATOR] action={action} nb={target_nb} ds={ds_name} accel={accel} wait_min={wait_min}")
 
       - name: Private Checkout From Grimm67123/apex
         if: steps.validate.outputs.needs_priv == 'true'
@@ -184,12 +238,14 @@ jobs:
       - name: Install Kaggle CLI
         run: python3 -m pip install -q --no-cache-dir kaggle
 
-      - name: Execute Locked Single-Notebook Operation
+      - name: Execute Locked Private Kaggle Operation
         id: run_kaggle
         shell: python
         env:
           ACTION: ${{ steps.validate.outputs.action }}
+          TARGET_NB: ${{ steps.validate.outputs.target_notebook }}
           NB_REL: ${{ steps.validate.outputs.notebook_relpath }}
+          DS_NAME: ${{ steps.validate.outputs.dataset_name }}
           INP_REL: ${{ steps.validate.outputs.inputs_relpath }}
           ACCEL: ${{ steps.validate.outputs.accelerator }}
           WAIT_MIN: ${{ steps.validate.outputs.wait_min }}
@@ -203,13 +259,28 @@ jobs:
           PRIVATE_REPO_PAT: ${{ secrets.PRIVATE_REPO_PAT }}
           GH_TOKEN_MASK: ${{ github.token }}
         run: |
-          import glob, json, os, re, shutil, stat, subprocess, sys, tarfile, time
+          import inspect, json, os, re, shutil, subprocess, sys, tarfile, time
 
-          # Strict immutable targets — NEVER configurable via workflow inputs
           LOCKED_OWNER = "grimm67123"
-          LOCKED_KERNEL_SLUG = f"{LOCKED_OWNER}/apex-inference-v1"
-          LOCKED_DATASET_SLUG = f"{LOCKED_OWNER}/apex-kaggle-inputs"
-          LOCKED_CODE_FILE = "apex-inference-v1.ipynb"
+          NOTEBOOK_MAP = {
+              "apex-testingandverification-for-agents": {
+                  "slug": f"{LOCKED_OWNER}/apex-testingandverification-for-agents",
+                  "title": "apex_testingandverification_for_agents",
+                  "code_file": "apex-testingandverification-for-agents.ipynb",
+              },
+              "apex-inference-v1": {
+                  "slug": f"{LOCKED_OWNER}/apex-inference-v1",
+                  "title": "apex_inference_v1",
+                  "code_file": "apex-inference-v1.ipynb",
+              },
+          }
+
+          action = os.environ["ACTION"]
+          target_nb_key = os.environ["TARGET_NB"]
+          nb_meta_cfg = NOTEBOOK_MAP[target_nb_key]
+          LOCKED_KERNEL_SLUG = nb_meta_cfg["slug"]
+          DS_NAME = os.environ["DS_NAME"]
+          LOCKED_DATASET_SLUG = f"{LOCKED_OWNER}/{DS_NAME}"
 
           ws = os.path.realpath(os.environ["GITHUB_WORKSPACE"])
           rt = os.path.realpath(os.environ["RUNNER_TEMP"])
@@ -224,7 +295,6 @@ jobs:
               shutil.rmtree(d, ignore_errors=True)
               os.makedirs(d, exist_ok=True)
 
-          # Configure isolated Kaggle credentials directory
           kuser = (os.environ.get("KAGGLE_USERNAME") or "").strip()
           kkey = (os.environ.get("KAGGLE_KEY") or "").strip()
           ktok = (os.environ.get("KAGGLE_API_TOKEN") or "").strip()
@@ -233,6 +303,7 @@ jobs:
               with open(kjson, "w", encoding="utf-8") as f:
                   json.dump({"username": kuser, "key": kkey}, f)
               os.chmod(kjson, 0o600)
+          os.environ["KAGGLE_CONFIG_DIR"] = kcfg_dir
 
           secrets_to_scrub = [
               v for v in (
@@ -255,6 +326,22 @@ jobs:
               r"(SPDX-License-Identifier:\s*AGPL|#include\s+\"apex/|^\s*(?:static\s+inline|typedef\s+struct)\s+apex_)"
           )
 
+          # Pre-push policy/anti-ban signatures (never allowed in notebook cells or staged inputs)
+          POLICY_BLOCK_RES = [
+              ("TPU usage prohibited", re.compile(r"\b(?:TPUClusterResolver|torch_xla|KAGGLE_TPU|COLAB_TPU_ADDR|tpu_strategy|devices\s*\(\s*['\"]tpu['\"])\b", re.I)),
+              ("Crypto mining / stratum prohibited", re.compile(r"\b(?:xmrig|stratum\+tcp|nicehash|ethminer|cpuminer|moneroocean|cryptonight)\b", re.I)),
+              ("Tunnel / reverse proxy prohibited", re.compile(r"\b(?:ngrok|cloudflared|bore\.pub|localtunnel|frpc|torsocks)\b|ssh\s+-R\b", re.I)),
+              ("DDoS / port scanner prohibited", re.compile(r"\b(?:masscan|hping3|zmap)\b|nmap\s+-s", re.I)),
+              ("Literal PAT/Kaggle token prohibited", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bKGAT_[A-Za-z0-9_-]{20,}\b")),
+              ("Forbidden third-party SDK header", re.compile(r"#\s*include\s*[<\"](?:cuda_runtime\.h|cuda\.h|vulkan/vulkan\.h)[>\"]")),
+              ("Kaggle destructive/publicity API inside code prohibited", re.compile(r"(?:(?<!\S)--public\b|\bkernels\s+delete\b|\bdataset_delete\b|is_private\s*[:=]\s*False|isPrivate\s*[:=]\s*False)")),
+          ]
+
+          def scan_content_policy(text: str, label: str):
+              for reason, rx in POLICY_BLOCK_RES:
+                  if rx.search(text):
+                      raise SystemExit(f"POLICY BLOCK ({label}): {reason}.")
+
           def sanitize_text(text: str) -> str:
               for sec in secrets_to_scrub:
                   text = text.replace(sec, "[REDACTED]")
@@ -272,16 +359,23 @@ jobs:
                       out_lines.append(line)
               return "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
 
-          def run_kaggle(args, timeout=180, check=False):
-              # Strict subprocess list execution; shell=False always
+          def run_kaggle(args, timeout=180, check=False, stdin_text=None):
               env = {**os.environ, "KAGGLE_CONFIG_DIR": kcfg_dir}
-              p = subprocess.run(["kaggle"] + args, env=env, capture_output=True, text=True, timeout=timeout, shell=False)
+              p = subprocess.run(
+                  ["kaggle"] + args,
+                  env=env,
+                  input=stdin_text,
+                  capture_output=True,
+                  text=True,
+                  timeout=timeout,
+                  shell=False,
+              )
               out = sanitize_text((p.stdout or "") + ("\n" + p.stderr if p.stderr else ""))
               if check and p.returncode != 0:
                   raise RuntimeError(f"kaggle {' '.join(args[:2])} failed (rc={p.returncode}): {out.strip()}")
               return p.returncode, out
 
-          def is_confined_file(root_real: str, rel: str) -> str:
+          def is_confined_path(root_real: str, rel: str) -> str:
               cand = os.path.join(root_real, rel)
               if os.path.islink(cand):
                   raise SystemExit("Rejected symlink target inside private checkout.")
@@ -290,29 +384,70 @@ jobs:
                   raise SystemExit("Path escaped private checkout root.")
               return real
 
-          def dataset_exists() -> bool:
-              rc, _ = run_kaggle(["datasets", "status", LOCKED_DATASET_SLUG], timeout=60)
+          def dataset_exists(slug: str) -> bool:
+              rc, _ = run_kaggle(["datasets", "status", slug], timeout=60)
               return rc == 0
 
-          def sync_private_inputs_if_needed(action: str, has_inp_rel: str, bundle_src: bool, run_label: str) -> bool:
-              if action not in {"push_and_run", "push_inputs_only"}:
-                  return False
-              if not has_inp_rel and not bundle_src:
+          def dataset_verify_private_and_owned(slug: str) -> bool:
+              # Enforce privacy invariant BEFORE allowing dataset_delete or overwriting
+              from kaggle.api.kaggle_api_extended import KaggleApi
+              api = KaggleApi()
+              api.authenticate()
+              owner, name = slug.split("/", 1)
+              if owner != LOCKED_OWNER:
+                  raise SystemExit("Owner lock violation.")
+              meta_dir = os.path.join(rt, "ds_meta_check")
+              shutil.rmtree(meta_dir, ignore_errors=True)
+              os.makedirs(meta_dir, exist_ok=True)
+              rc, out = run_kaggle(["datasets", "metadata", "-p", meta_dir, slug], timeout=60)
+              meta_file = os.path.join(meta_dir, "dataset-metadata.json")
+              if rc == 0 and os.path.isfile(meta_file):
+                  md = json.load(open(meta_file, encoding="utf-8"))
+                  if md.get("isPrivate") is False:
+                      raise SystemExit(f"Safety block: dataset {slug} is marked public (isPrivate=False). Refusing operation.")
+                  if md.get("isPrivate") is True:
+                      return True
+              # Fallback check via dataset list private mine=True
+              mine = api.dataset_list(mine=True, search=name) or []
+              for d in mine:
+                  ref = getattr(d, "ref", "") or ""
+                  if ref.lower() == slug.lower():
+                      priv = getattr(d, "isPrivateNullable", getattr(d, "isPrivate", None))
+                      if priv is False:
+                          raise SystemExit(f"Safety block: dataset {slug} is public. Refusing operation.")
+                      return True
+              raise SystemExit(f"Safety block: could not confirm {slug} is an existing private dataset owned by {LOCKED_OWNER}.")
+
+          def sync_private_inputs_if_needed(do_sync: bool, has_inp_rel: str, bundle_src: bool, run_label: str) -> bool:
+              if not do_sync or (not has_inp_rel and not bundle_src):
                   return False
               if not os.path.isdir(priv_dir):
                   raise SystemExit("Private checkout directory missing.")
 
+              staged_bytes = 0
+              MAX_DATASET_STAGE_BYTES = 250 * 1024 * 1024
+              FORBIDDEN_STAGE_EXT = (".exe", ".dll", ".so", ".dylib", ".bin")
               staged_any = False
+
               if has_inp_rel:
-                  inp_real = is_confined_file(priv_dir, has_inp_rel)
+                  inp_real = is_confined_path(priv_dir, has_inp_rel)
                   if not os.path.isdir(inp_real):
                       raise SystemExit(f"inputs_relpath directory not found inside private repo: {has_inp_rel}")
                   for root, dirs, files in os.walk(inp_real, followlinks=False):
                       dirs[:] = [d for d in dirs if d != ".git"]
-                      for fn in files:
+                      for fn in sorted(files):
                           src_f = os.path.join(root, fn)
                           if os.path.islink(src_f):
                               continue
+                          low_fn = fn.lower()
+                          if low_fn.endswith(FORBIDDEN_STAGE_EXT) or low_fn.endswith(".env") or "secret" in low_fn:
+                              raise SystemExit(f"Policy block: forbidden dataset input filename {fn}")
+                          sz = os.path.getsize(src_f)
+                          staged_bytes += sz
+                          if staged_bytes > MAX_DATASET_STAGE_BYTES:
+                              raise SystemExit("Size cap exceeded: staged private dataset exceeds 250 MiB limit.")
+                          if sz <= 4 * 1024 * 1024 and low_fn.endswith((".py", ".sh", ".txt", ".json", ".yaml", ".yml", ".md", ".cfg")):
+                              scan_content_policy(open(src_f, encoding="utf-8", errors="ignore").read(), f"input:{fn}")
                           rel_sub = os.path.relpath(src_f, inp_real)
                           dst_f = os.path.join(ds_stage, rel_sub)
                           os.makedirs(os.path.dirname(dst_f), exist_ok=True)
@@ -349,9 +484,9 @@ jobs:
               if not staged_any:
                   return False
 
-              # Lock private dataset metadata (NEVER public, NEVER delete versions)
+              # Lock private dataset metadata (ALWAYS private, NEVER public, NEVER -d version deletion)
               ds_meta = {
-                  "title": "apex-kaggle-inputs",
+                  "title": DS_NAME,
                   "id": LOCKED_DATASET_SLUG,
                   "licenses": [{"name": "other"}],
                   "isPrivate": True,
@@ -359,21 +494,22 @@ jobs:
               with open(os.path.join(ds_stage, "dataset-metadata.json"), "w", encoding="utf-8") as f:
                   json.dump(ds_meta, f, indent=2)
 
-              if dataset_exists():
+              if dataset_exists(LOCKED_DATASET_SLUG):
+                  dataset_verify_private_and_owned(LOCKED_DATASET_SLUG)
                   rc, out = run_kaggle(
                       ["datasets", "version", "-p", ds_stage, "-m", f"update-{run_label}", "--dir-mode", "zip"],
                       timeout=300,
                       check=True,
                   )
-                  print(f"[INPUT-DATASET] Pushed additive dataset version (rc={rc}): {out.strip()}")
+                  print(f"[INPUT-DATASET] Pushed additive private dataset version to {LOCKED_DATASET_SLUG} (rc={rc}): {out.strip()}")
               else:
                   rc, out = run_kaggle(
                       ["datasets", "create", "-p", ds_stage, "--dir-mode", "zip"],
                       timeout=300,
                       check=True,
                   )
-                  print(f"[INPUT-DATASET] Created private dataset {LOCKED_DATASET_SLUG} (rc={rc}): {out.strip()}")
-              # Wait briefly for Kaggle backend dataset indexing before referencing in kernel metadata
+                  print(f"[INPUT-DATASET] Created PRIVATE dataset {LOCKED_DATASET_SLUG} (rc={rc}): {out.strip()}")
+
               for _ in range(9):
                   rc_s, st_s = run_kaggle(["datasets", "status", LOCKED_DATASET_SLUG], timeout=45)
                   if rc_s == 0 and "ready" in st_s.lower():
@@ -382,7 +518,6 @@ jobs:
               return True
 
           def parse_and_publish_outputs():
-              # Allow ONLY bounded safe telemetry/report/log text artifacts; delete binaries & code!
               ALLOWED_EXT = {".log", ".txt", ".json", ".csv", ".tsv", ".md"}
               MAX_FILE_BYTES = 16 * 1024 * 1024
               MAX_TOTAL_BYTES = 40 * 1024 * 1024
@@ -401,13 +536,12 @@ jobs:
                       ext = os.path.splitext(fn)[1].lower()
                       sz = os.path.getsize(src_p)
                       if ext not in ALLOWED_EXT or sz > MAX_FILE_BYTES or (total_kept + sz) > MAX_TOTAL_BYTES:
-                          print(f"[FILTER] Dropped disallowed/oversized output file from public artifacts: {fn} ({sz} B)")
+                          print(f"[FILTER] Dropped disallowed/oversized output file: {fn} ({sz} B)")
                           os.remove(src_p)
                           continue
                       with open(src_p, "r", encoding="utf-8", errors="replace") as rf:
                           raw_txt = rf.read()
                       if ext == ".log":
-                          # Decode Kaggle JSON-lines execution logs into clean readable stdout
                           parsed = []
                           for ln in raw_txt.splitlines():
                               s = ln.strip()
@@ -437,7 +571,7 @@ jobs:
 
               for fn, txt in log_lines_readable:
                   lines = txt.splitlines()
-                  print(f"\n=== KAGGLE LOG ({fn}, {len(lines)} lines, showing tail <= 500) ===")
+                  print(f"\n=== KAGGLE LOG ({fn}, {len(lines)} lines, tail <= 500) ===")
                   print("\n".join(lines[-500:]))
 
               for root_c, _, files_c in os.walk(out_clean, followlinks=False):
@@ -446,10 +580,9 @@ jobs:
                           p = os.path.join(root_c, fn)
                           rel_c = os.path.relpath(p, out_clean)
                           lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
-                          print(f"\n=== KAGGLE REPORT ({rel_c}, {len(lines)} lines, showing tail <= 600) ===")
+                          print(f"\n=== KAGGLE REPORT ({rel_c}, {len(lines)} lines, tail <= 600) ===")
                           print("\n".join(lines[-600:]))
 
-          action = os.environ["ACTION"]
           nb_rel = os.environ["NB_REL"]
           inp_rel = os.environ["INP_REL"]
           accel = os.environ["ACCEL"]
@@ -459,47 +592,82 @@ jobs:
           attach_ds = (os.environ.get("ATTACH_DS", "true").lower() == "true")
           enable_net = (os.environ.get("EN_NET", "true").lower() == "true")
 
-          ds_pushed = sync_private_inputs_if_needed(action, inp_rel, bundle_src, run_label)
+          if action == "dataset_status":
+              rc, out = run_kaggle(["datasets", "status", LOCKED_DATASET_SLUG], timeout=60, check=True)
+              print(f"[DATASET-STATUS] {LOCKED_DATASET_SLUG}: {out.strip()}")
+              sys.exit(0)
 
-          if action == "push_inputs_only":
-              print("[DONE] Inputs synced to private dataset without launching notebook.")
+          if action == "dataset_create_or_update":
+              ok = sync_private_inputs_if_needed(True, inp_rel, bundle_src, run_label)
+              if not ok:
+                  raise SystemExit("Nothing staged for dataset_create_or_update (enable bundle_source_tarball or provide inputs_relpath).")
+              sys.exit(0)
+
+          if action == "dataset_delete":
+              dataset_verify_private_and_owned(LOCKED_DATASET_SLUG)
+              from kaggle.api.kaggle_api_extended import KaggleApi
+              api = KaggleApi()
+              api.authenticate()
+              owner, name = LOCKED_DATASET_SLUG.split("/", 1)
+              try:
+                  sig = inspect.signature(api.dataset_delete)
+                  params = [p for p in sig.parameters if p != "self"]
+                  if len(params) >= 2:
+                      api.dataset_delete(owner, name)
+                  else:
+                      api.dataset_delete(LOCKED_DATASET_SLUG)
+                  print(f"[DATASET-DELETED] Private dataset deleted cleanly via KaggleApi: {LOCKED_DATASET_SLUG}")
+              except Exception as api_exc:
+                  print(f"[DATASET-DELETE-WARN] KaggleApi fallback to CLI confirmation: {sanitize_text(str(api_exc))}")
+                  rc, out = run_kaggle(["datasets", "delete", LOCKED_DATASET_SLUG], timeout=90, check=True, stdin_text="y\n")
+                  print(f"[DATASET-DELETED] {LOCKED_DATASET_SLUG} (rc={rc}): {out.strip()}")
               sys.exit(0)
 
           if action == "status":
               rc, out = run_kaggle(["kernels", "status", LOCKED_KERNEL_SLUG], timeout=60, check=True)
-              print(f"[STATUS] {out.strip()}")
+              print(f"[STATUS] {LOCKED_KERNEL_SLUG}: {out.strip()}")
               sys.exit(0)
 
           if action == "fetch_output":
               rc, st_out = run_kaggle(["kernels", "status", LOCKED_KERNEL_SLUG], timeout=60)
-              print(f"[STATUS] {st_out.strip()}")
+              print(f"[STATUS] {LOCKED_KERNEL_SLUG}: {st_out.strip()}")
               parse_and_publish_outputs()
               sys.exit(0)
 
           # action == "push_and_run"
-          nb_real = is_confined_file(priv_dir, nb_rel)
+          nb_real = is_confined_path(priv_dir, nb_rel)
           if not os.path.isfile(nb_real):
               raise SystemExit(f"Notebook not found in private repo: {nb_rel}")
           with open(nb_real, "r", encoding="utf-8") as nf:
               nb_obj = json.load(nf)
-          if not isinstance(nb_obj, dict) or "cells" not in nb_obj:
+          if not isinstance(nb_obj, dict) or "cells" not in nb_obj or not isinstance(nb_obj["cells"], list):
               raise SystemExit("Invalid .ipynb JSON structure.")
 
-          # Prevent accidental hardcoded PATs inside committed notebook cells
-          nb_text_dump = json.dumps(nb_obj)
-          if re.search(r"\b(?:ghp|gho|ghu)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bKGAT_[A-Za-z0-9_-]{20,}\b", nb_text_dump):
-              raise SystemExit("Security abort: detected literal token pattern inside notebook JSON.")
+          # Enforce TPU ban inside notebook metadata & scan every cell against policy/anti-ban signatures
+          nb_meta_str = json.dumps(nb_obj.get("metadata", {})).lower()
+          if "tpu" in nb_meta_str:
+              raise SystemExit("Security lock: notebook metadata references TPU; TPUs are strictly prohibited.")
+          for idx, cell in enumerate(nb_obj["cells"]):
+              src = cell.get("source", "")
+              if isinstance(src, list):
+                  src = "".join(str(x) for x in src)
+              scan_content_policy(str(src), f"cell[{idx}]")
 
-          shutil.copy2(nb_real, os.path.join(kn_stage, LOCKED_CODE_FILE))
-
+          ds_pushed = sync_private_inputs_if_needed(True, inp_rel, bundle_src, run_label)
           use_ds = False
-          if ds_pushed or (attach_ds and dataset_exists()):
+          if ds_pushed:
+              use_ds = True
+          elif attach_ds and dataset_exists(LOCKED_DATASET_SLUG):
+              dataset_verify_private_and_owned(LOCKED_DATASET_SLUG)
               use_ds = True
 
+          shutil.copy2(nb_real, os.path.join(kn_stage, nb_meta_cfg["code_file"]))
+
+          # Hardcoded private, TPU-banned, locked-slug metadata (cannot delete version history)
           meta = {
               "id": LOCKED_KERNEL_SLUG,
-              "title": "apex_inference_v1",
-              "code_file": LOCKED_CODE_FILE,
+              "title": nb_meta_cfg["title"],
+              "code_file": nb_meta_cfg["code_file"],
               "language": "python",
               "kernel_type": "notebook",
               "is_private": True,
@@ -518,9 +686,8 @@ jobs:
           with open(os.path.join(kn_stage, "kernel-metadata.json"), "w", encoding="utf-8") as mf:
               json.dump(meta, mf, indent=2)
 
-          # Additive push: strictly appends a new version on grimm67123/apex-inference-v1
           rc, push_out = run_kaggle(["kernels", "push", "-p", kn_stage], timeout=180, check=True)
-          print(f"[KERNEL-PUSH] {push_out.strip()}")
+          print(f"[KERNEL-PUSH] {LOCKED_KERNEL_SLUG} (is_private=True, enable_tpu=False): {push_out.strip()}")
 
           if wait_min == 0:
               print("[ASYNC] Pushed additive version; wait_timeout_minutes=0 so exiting immediately.")
@@ -578,4 +745,5 @@ jobs:
         shell: bash
         run: |
           rm -rf "${GITHUB_WORKSPACE}/_priv_apex" "${GITHUB_WORKSPACE}/sanitized_kaggle_output" \
-                 "${RUNNER_TEMP}/kcfg" "${RUNNER_TEMP}/ds_stage" "${RUNNER_TEMP}/kn_stage" "${RUNNER_TEMP}/kout_raw" || true
+                 "${RUNNER_TEMP}/kcfg" "${RUNNER_TEMP}/ds_stage" "${RUNNER_TEMP}/kn_stage" \
+                 "${RUNNER_TEMP}/kout_raw" "${RUNNER_TEMP}/ds_meta_check" || true
