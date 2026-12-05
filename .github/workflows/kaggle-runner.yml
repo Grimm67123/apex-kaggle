@@ -1,0 +1,573 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Security-Hardened Single-Notebook Kaggle Runner for Grimm67123/apex-kaggle
+#
+# Access & Control Invariants:
+#   1. Triggered strictly via manual workflow_dispatch by repository owner only.
+#   2. Hardcoded target notebook: grimm67123/apex-inference-v1 (is_private: true).
+#   3. Hardcoded single optional input dataset: grimm67123/apex-kaggle-inputs (isPrivate: true).
+#   4. Additive-only operations (push new notebook/dataset version, poll status, fetch output).
+#      ZERO deletion flags or history-removal API calls are ever permitted.
+#   5. Zero-leak guarantee: all GitHub/Kaggle credentials and credentialed URLs are masked and
+#      scrubbed before stdout logging or artifact upload; raw source files and binaries are
+#      stripped before artifact upload since this repository and its logs/artifacts are public.
+
+name: Kaggle Single-Notebook Runner (apex-inference-v1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Operation on locked notebook grimm67123/apex-inference-v1"
+        type: choice
+        required: true
+        default: "push_and_run"
+        options:
+          - push_and_run
+          - push_inputs_only
+          - status
+          - fetch_output
+      apex_ref:
+        description: "Branch, tag, or commit SHA in private Grimm67123/apex"
+        type: string
+        required: false
+        default: "main"
+      notebook_relpath:
+        description: "Notebook path under kaggle/ inside private Grimm67123/apex"
+        type: string
+        required: false
+        default: "kaggle/apex_inference_v1.ipynb"
+      inputs_relpath:
+        description: "Optional inputs folder under kaggle/inputs inside private Grimm67123/apex"
+        type: string
+        required: false
+        default: ""
+      bundle_source_tarball:
+        description: "Include non-.git source tarball apex_src.tar.gz inside private Kaggle input dataset"
+        type: boolean
+        required: false
+        default: true
+      attach_inputs_dataset:
+        description: "Attach private dataset grimm67123/apex-kaggle-inputs to notebook metadata"
+        type: boolean
+        required: false
+        default: true
+      accelerator:
+        description: "Kaggle compute accelerator"
+        type: choice
+        required: false
+        default: "NvidiaTeslaT4"
+        options:
+          - NvidiaTeslaT4
+          - NvidiaP100
+          - None
+      enable_internet:
+        description: "Enable internet inside Kaggle kernel"
+        type: boolean
+        required: false
+        default: true
+      wait_timeout_minutes:
+        description: "Max poll wait (0 = fire and return; clamped 0..140 min)"
+        type: string
+        required: false
+        default: "135"
+      run_label:
+        description: "Safe ASCII run tag for log/artifact correlation"
+        type: string
+        required: false
+        default: "apex-run"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: locked-kaggle-grimm67123-apex-inference-v1
+  cancel-in-progress: false
+
+jobs:
+  kaggle-locked-runner:
+    name: Locked Kaggle Runner (${{ inputs.action || 'push_and_run' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 155
+    if: github.repository == 'Grimm67123/apex-kaggle' && github.actor == github.repository_owner
+
+    steps:
+      - name: Mask Secrets & Validate Inputs Strictly
+        id: validate
+        shell: python
+        env:
+          IN_ACTION: ${{ inputs.action }}
+          IN_REF: ${{ inputs.apex_ref }}
+          IN_NB_PATH: ${{ inputs.notebook_relpath }}
+          IN_INP_PATH: ${{ inputs.inputs_relpath }}
+          IN_ACCEL: ${{ inputs.accelerator }}
+          IN_WAIT: ${{ inputs.wait_timeout_minutes }}
+          IN_LABEL: ${{ inputs.run_label }}
+          S_KUSER: ${{ secrets.KAGGLE_USERNAME }}
+          S_KKEY: ${{ secrets.KAGGLE_KEY }}
+          S_KTOK: ${{ secrets.KAGGLE_API_TOKEN }}
+          S_PAT: ${{ secrets.PRIVATE_REPO_PAT }}
+        run: |
+          import os, re, sys
+
+          # Reinforce runner masking on every credential string
+          for env_name in ("S_KUSER", "S_KKEY", "S_KTOK", "S_PAT"):
+              v = os.environ.get(env_name, "")
+              if v:
+                  for part in {v, v.strip()}:
+                      if part:
+                          print(f"::add-mask::{part}")
+
+          action = (os.environ.get("IN_ACTION") or "push_and_run").strip()
+          if action not in {"push_and_run", "push_inputs_only", "status", "fetch_output"}:
+              raise SystemExit(f"Rejected invalid action: {action!r}")
+
+          apex_ref = (os.environ.get("IN_REF") or "main").strip()
+          if not re.fullmatch(r"[A-Za-z0-9._/-]{1,80}", apex_ref) or ".." in apex_ref or "//" in apex_ref or apex_ref.startswith(("-", ".", "/")) or apex_ref.endswith(("/", ".lock")):
+              raise SystemExit("Rejected invalid apex_ref format.")
+
+          nb_path = (os.environ.get("IN_NB_PATH") or "kaggle/apex_inference_v1.ipynb").strip().replace("\\", "/")
+          if ".." in nb_path or not re.fullmatch(r"kaggle/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\.ipynb", nb_path):
+              raise SystemExit("Rejected notebook_relpath: must stay cleanly under kaggle/*.ipynb.")
+
+          inp_path = (os.environ.get("IN_INP_PATH") or "").strip().replace("\\", "/")
+          if inp_path:
+              if ".." in inp_path or not re.fullmatch(r"kaggle/inputs(/[A-Za-z0-9._-]+)*", inp_path):
+                  raise SystemExit("Rejected inputs_relpath: must stay cleanly under kaggle/inputs.")
+
+          accel = (os.environ.get("IN_ACCEL") or "NvidiaTeslaT4").strip()
+          if accel not in {"NvidiaTeslaT4", "NvidiaP100", "None"}:
+              raise SystemExit("Rejected accelerator choice.")
+
+          wait_raw = (os.environ.get("IN_WAIT") or "135").strip()
+          if not re.fullmatch(r"\d{1,3}", wait_raw):
+              raise SystemExit("Rejected wait_timeout_minutes: must be integer 0..140.")
+          wait_min = min(140, max(0, int(wait_raw)))
+
+          run_label = (os.environ.get("IN_LABEL") or "apex-run").strip()
+          if not re.fullmatch(r"[A-Za-z0-9._:-]{1,48}", run_label):
+              raise SystemExit("Rejected run_label: allowed [A-Za-z0-9._:-]{1,48}.")
+
+          needs_priv = "true" if action in {"push_and_run", "push_inputs_only"} else "false"
+          if needs_priv == "true" and not (os.environ.get("S_PAT") or "").strip():
+              raise SystemExit("Missing required PRIVATE_REPO_PAT secret for private checkout.")
+
+          kuser = (os.environ.get("S_KUSER") or "").strip()
+          kkey = (os.environ.get("S_KKEY") or "").strip()
+          ktok = (os.environ.get("S_KTOK") or "").strip()
+          if not ((kuser and kkey) or ktok):
+              raise SystemExit("Missing Kaggle credentials (set KAGGLE_USERNAME + KAGGLE_KEY or KAGGLE_API_TOKEN in repo secrets).")
+          if kuser and kuser.lower() != "grimm67123":
+              raise SystemExit("Security lock: KAGGLE_USERNAME does not match locked account owner.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              gh_out.write(f"action={action}\n")
+              gh_out.write(f"apex_ref={apex_ref}\n")
+              gh_out.write(f"notebook_relpath={nb_path}\n")
+              gh_out.write(f"inputs_relpath={inp_path}\n")
+              gh_out.write(f"accelerator={accel}\n")
+              gh_out.write(f"wait_min={wait_min}\n")
+              gh_out.write(f"run_label={run_label}\n")
+              gh_out.write(f"needs_priv={needs_priv}\n")
+          print(f"[LOCKED-VALIDATOR] action={action} ref={apex_ref} accel={accel} wait_min={wait_min} label={run_label}")
+
+      - name: Private Checkout From Grimm67123/apex
+        if: steps.validate.outputs.needs_priv == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Grimm67123/apex
+          ref: ${{ steps.validate.outputs.apex_ref }}
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          path: _priv_apex
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Kaggle CLI
+        run: python3 -m pip install -q --no-cache-dir kaggle
+
+      - name: Execute Locked Single-Notebook Operation
+        id: run_kaggle
+        shell: python
+        env:
+          ACTION: ${{ steps.validate.outputs.action }}
+          NB_REL: ${{ steps.validate.outputs.notebook_relpath }}
+          INP_REL: ${{ steps.validate.outputs.inputs_relpath }}
+          ACCEL: ${{ steps.validate.outputs.accelerator }}
+          WAIT_MIN: ${{ steps.validate.outputs.wait_min }}
+          RUN_LABEL: ${{ steps.validate.outputs.run_label }}
+          BUNDLE_SRC: ${{ inputs.bundle_source_tarball }}
+          ATTACH_DS: ${{ inputs.attach_inputs_dataset }}
+          EN_NET: ${{ inputs.enable_internet }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          PRIVATE_REPO_PAT: ${{ secrets.PRIVATE_REPO_PAT }}
+          GH_TOKEN_MASK: ${{ github.token }}
+        run: |
+          import glob, json, os, re, shutil, stat, subprocess, sys, tarfile, time
+
+          # Strict immutable targets — NEVER configurable via workflow inputs
+          LOCKED_OWNER = "grimm67123"
+          LOCKED_KERNEL_SLUG = f"{LOCKED_OWNER}/apex-inference-v1"
+          LOCKED_DATASET_SLUG = f"{LOCKED_OWNER}/apex-kaggle-inputs"
+          LOCKED_CODE_FILE = "apex-inference-v1.ipynb"
+
+          ws = os.path.realpath(os.environ["GITHUB_WORKSPACE"])
+          rt = os.path.realpath(os.environ["RUNNER_TEMP"])
+          priv_dir = os.path.realpath(os.path.join(ws, "_priv_apex"))
+          kcfg_dir = os.path.join(rt, "kcfg")
+          ds_stage = os.path.join(rt, "ds_stage")
+          kn_stage = os.path.join(rt, "kn_stage")
+          out_raw = os.path.join(rt, "kout_raw")
+          out_clean = os.path.join(ws, "sanitized_kaggle_output")
+
+          for d in (kcfg_dir, ds_stage, kn_stage, out_raw, out_clean):
+              shutil.rmtree(d, ignore_errors=True)
+              os.makedirs(d, exist_ok=True)
+
+          # Configure isolated Kaggle credentials directory
+          kuser = (os.environ.get("KAGGLE_USERNAME") or "").strip()
+          kkey = (os.environ.get("KAGGLE_KEY") or "").strip()
+          ktok = (os.environ.get("KAGGLE_API_TOKEN") or "").strip()
+          if kuser and kkey:
+              kjson = os.path.join(kcfg_dir, "kaggle.json")
+              with open(kjson, "w", encoding="utf-8") as f:
+                  json.dump({"username": kuser, "key": kkey}, f)
+              os.chmod(kjson, 0o600)
+
+          secrets_to_scrub = [
+              v for v in (
+                  kkey,
+                  ktok,
+                  os.environ.get("PRIVATE_REPO_PAT", ""),
+                  os.environ.get("GH_TOKEN_MASK", ""),
+              ) if v and len(v.strip()) >= 6
+          ]
+
+          SECRET_REGEXES = [
+              re.compile(r"https://[^@\s/\"']+@github\.com"),
+              re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b"),
+              re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"),
+              re.compile(r"\bKGAT_[A-Za-z0-9_-]{12,}\b"),
+              re.compile(r"(?i)(authorization\s*:\s*(?:bearer|token|basic)\s+)[^\s\"']+"),
+              re.compile(r"(?i)(KAGGLE_KEY|KAGGLE_API_TOKEN|PRIVATE_REPO_PAT|PRIVATE_REPO_GHP)\s*=\s*[^\s\"']+"),
+          ]
+          SOURCE_LINE_RE = re.compile(
+              r"(SPDX-License-Identifier:\s*AGPL|#include\s+\"apex/|^\s*(?:static\s+inline|typedef\s+struct)\s+apex_)"
+          )
+
+          def sanitize_text(text: str) -> str:
+              for sec in secrets_to_scrub:
+                  text = text.replace(sec, "[REDACTED]")
+              text = SECRET_REGEXES[0].sub("https://[REDACTED]@github.com", text)
+              text = SECRET_REGEXES[1].sub("[REDACTED_GH_TOKEN]", text)
+              text = SECRET_REGEXES[2].sub("[REDACTED_GH_PAT]", text)
+              text = SECRET_REGEXES[3].sub("[REDACTED_KAGGLE_TOKEN]", text)
+              text = SECRET_REGEXES[4].sub(r"\1[REDACTED]", text)
+              text = SECRET_REGEXES[5].sub(r"\1=[REDACTED]", text)
+              out_lines = []
+              for line in text.splitlines():
+                  if SOURCE_LINE_RE.search(line):
+                      out_lines.append("[PRIVATE-SOURCE-LINE-SCRUBBED]")
+                  else:
+                      out_lines.append(line)
+              return "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
+
+          def run_kaggle(args, timeout=180, check=False):
+              # Strict subprocess list execution; shell=False always
+              env = {**os.environ, "KAGGLE_CONFIG_DIR": kcfg_dir}
+              p = subprocess.run(["kaggle"] + args, env=env, capture_output=True, text=True, timeout=timeout, shell=False)
+              out = sanitize_text((p.stdout or "") + ("\n" + p.stderr if p.stderr else ""))
+              if check and p.returncode != 0:
+                  raise RuntimeError(f"kaggle {' '.join(args[:2])} failed (rc={p.returncode}): {out.strip()}")
+              return p.returncode, out
+
+          def is_confined_file(root_real: str, rel: str) -> str:
+              cand = os.path.join(root_real, rel)
+              if os.path.islink(cand):
+                  raise SystemExit("Rejected symlink target inside private checkout.")
+              real = os.path.realpath(cand)
+              if not (real == root_real or real.startswith(root_real + os.sep)):
+                  raise SystemExit("Path escaped private checkout root.")
+              return real
+
+          def dataset_exists() -> bool:
+              rc, _ = run_kaggle(["datasets", "status", LOCKED_DATASET_SLUG], timeout=60)
+              return rc == 0
+
+          def sync_private_inputs_if_needed(action: str, has_inp_rel: str, bundle_src: bool, run_label: str) -> bool:
+              if action not in {"push_and_run", "push_inputs_only"}:
+                  return False
+              if not has_inp_rel and not bundle_src:
+                  return False
+              if not os.path.isdir(priv_dir):
+                  raise SystemExit("Private checkout directory missing.")
+
+              staged_any = False
+              if has_inp_rel:
+                  inp_real = is_confined_file(priv_dir, has_inp_rel)
+                  if not os.path.isdir(inp_real):
+                      raise SystemExit(f"inputs_relpath directory not found inside private repo: {has_inp_rel}")
+                  for root, dirs, files in os.walk(inp_real, followlinks=False):
+                      dirs[:] = [d for d in dirs if d != ".git"]
+                      for fn in files:
+                          src_f = os.path.join(root, fn)
+                          if os.path.islink(src_f):
+                              continue
+                          rel_sub = os.path.relpath(src_f, inp_real)
+                          dst_f = os.path.join(ds_stage, rel_sub)
+                          os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+                          shutil.copy2(src_f, dst_f)
+                          staged_any = True
+
+              if bundle_src:
+                  tar_path = os.path.join(ds_stage, "apex_src.tar.gz")
+                  EXCLUDED_TOP = {".git", ".github", "kaggle", "build", "build_local", "scratch"}
+                  EXCLUDED_EXT = (".gguf", ".apx", ".exe", ".dll", ".so", ".dylib", ".obj", ".o", ".a", ".lib")
+                  def tar_filter(ti: tarfile.TarInfo):
+                      parts = ti.name.strip("./").split("/")
+                      if parts and (parts[0] in EXCLUDED_TOP or parts[0].startswith("build")):
+                          return None
+                      if any(p.startswith(".") and p not in {".gitignore"} for p in parts):
+                          return None
+                      base = os.path.basename(ti.name).lower()
+                      if base.endswith(EXCLUDED_EXT) or "secret" in base or base.endswith(".env"):
+                          return None
+                      if ti.issym() or ti.islnk():
+                          return None
+                      return ti
+                  with tarfile.open(tar_path, "w:gz") as tf:
+                      for entry in sorted(os.listdir(priv_dir)):
+                          if entry in EXCLUDED_TOP or entry.startswith("build"):
+                              continue
+                          full = os.path.join(priv_dir, entry)
+                          if os.path.islink(full):
+                              continue
+                          tf.add(full, arcname=entry, filter=tar_filter)
+                  print(f"[INPUT-DATASET] Bundled clean non-.git source tarball ({os.path.getsize(tar_path)} bytes).")
+                  staged_any = True
+
+              if not staged_any:
+                  return False
+
+              # Lock private dataset metadata (NEVER public, NEVER delete versions)
+              ds_meta = {
+                  "title": "apex-kaggle-inputs",
+                  "id": LOCKED_DATASET_SLUG,
+                  "licenses": [{"name": "other"}],
+                  "isPrivate": True,
+              }
+              with open(os.path.join(ds_stage, "dataset-metadata.json"), "w", encoding="utf-8") as f:
+                  json.dump(ds_meta, f, indent=2)
+
+              if dataset_exists():
+                  rc, out = run_kaggle(
+                      ["datasets", "version", "-p", ds_stage, "-m", f"update-{run_label}", "--dir-mode", "zip"],
+                      timeout=300,
+                      check=True,
+                  )
+                  print(f"[INPUT-DATASET] Pushed additive dataset version (rc={rc}): {out.strip()}")
+              else:
+                  rc, out = run_kaggle(
+                      ["datasets", "create", "-p", ds_stage, "--dir-mode", "zip"],
+                      timeout=300,
+                      check=True,
+                  )
+                  print(f"[INPUT-DATASET] Created private dataset {LOCKED_DATASET_SLUG} (rc={rc}): {out.strip()}")
+              return True
+
+          def parse_and_publish_outputs():
+              # Allow ONLY bounded safe telemetry/report/log text artifacts; delete binaries & code!
+              ALLOWED_EXT = {".log", ".txt", ".json", ".csv", ".tsv", ".md"}
+              MAX_FILE_BYTES = 16 * 1024 * 1024
+              MAX_TOTAL_BYTES = 40 * 1024 * 1024
+              total_kept = 0
+
+              rc, out = run_kaggle(["kernels", "output", LOCKED_KERNEL_SLUG, "-p", out_raw], timeout=240)
+              print(f"[KAGGLE-OUTPUT] download rc={rc} msg={out.strip()}")
+
+              log_lines_readable = []
+              for root, _, files in os.walk(out_raw, followlinks=False):
+                  for fn in sorted(files):
+                      src_p = os.path.join(root, fn)
+                      if os.path.islink(src_p):
+                          os.remove(src_p)
+                          continue
+                      ext = os.path.splitext(fn)[1].lower()
+                      sz = os.path.getsize(src_p)
+                      if ext not in ALLOWED_EXT or sz > MAX_FILE_BYTES or (total_kept + sz) > MAX_TOTAL_BYTES:
+                          print(f"[FILTER] Dropped disallowed/oversized output file from public artifacts: {fn} ({sz} B)")
+                          os.remove(src_p)
+                          continue
+                      with open(src_p, "r", encoding="utf-8", errors="replace") as rf:
+                          raw_txt = rf.read()
+                      if ext == ".log":
+                          # Decode Kaggle JSON-lines execution logs into clean readable stdout
+                          parsed = []
+                          for ln in raw_txt.splitlines():
+                              s = ln.strip()
+                              if s.startswith("{") and s.endswith("}"):
+                                  try:
+                                      obj = json.loads(s)
+                                      d = obj.get("data")
+                                      if isinstance(d, str):
+                                          parsed.append(d.rstrip("\n"))
+                                      elif d is not None:
+                                          parsed.append(str(d))
+                                      continue
+                                  except Exception:
+                                      pass
+                              parsed.append(ln)
+                          raw_txt = "\n".join(parsed) + "\n"
+                          clean_txt = sanitize_text(raw_txt)
+                          log_lines_readable.append((fn, clean_txt))
+                      else:
+                          clean_txt = sanitize_text(raw_txt)
+                      rel_out = os.path.relpath(src_p, out_raw)
+                      dst_p = os.path.join(out_clean, rel_out)
+                      os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+                      with open(dst_p, "w", encoding="utf-8") as wf:
+                          wf.write(clean_txt)
+                      total_kept += len(clean_txt.encode("utf-8"))
+
+              for fn, txt in log_lines_readable:
+                  lines = txt.splitlines()
+                  print(f"\n=== KAGGLE LOG ({fn}, {len(lines)} lines, showing tail <= 500) ===")
+                  print("\n".join(lines[-500:]))
+
+              for fn in sorted(os.listdir(out_clean)):
+                  if fn.endswith((".txt", ".json")) and not fn.endswith(".log"):
+                      p = os.path.join(out_clean, fn)
+                      lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
+                      print(f"\n=== KAGGLE REPORT ({fn}, {len(lines)} lines, showing tail <= 600) ===")
+                      print("\n".join(lines[-600:]))
+
+          action = os.environ["ACTION"]
+          nb_rel = os.environ["NB_REL"]
+          inp_rel = os.environ["INP_REL"]
+          accel = os.environ["ACCEL"]
+          wait_min = int(os.environ["WAIT_MIN"])
+          run_label = os.environ["RUN_LABEL"]
+          bundle_src = (os.environ.get("BUNDLE_SRC", "true").lower() == "true")
+          attach_ds = (os.environ.get("ATTACH_DS", "true").lower() == "true")
+          enable_net = (os.environ.get("EN_NET", "true").lower() == "true")
+
+          ds_pushed = sync_private_inputs_if_needed(action, inp_rel, bundle_src, run_label)
+
+          if action == "push_inputs_only":
+              print("[DONE] Inputs synced to private dataset without launching notebook.")
+              sys.exit(0)
+
+          if action == "status":
+              rc, out = run_kaggle(["kernels", "status", LOCKED_KERNEL_SLUG], timeout=60, check=True)
+              print(f"[STATUS] {out.strip()}")
+              sys.exit(0)
+
+          if action == "fetch_output":
+              rc, st_out = run_kaggle(["kernels", "status", LOCKED_KERNEL_SLUG], timeout=60)
+              print(f"[STATUS] {st_out.strip()}")
+              parse_and_publish_outputs()
+              sys.exit(0)
+
+          # action == "push_and_run"
+          nb_real = is_confined_file(priv_dir, nb_rel)
+          if not os.path.isfile(nb_real):
+              raise SystemExit(f"Notebook not found in private repo: {nb_rel}")
+          with open(nb_real, "r", encoding="utf-8") as nf:
+              nb_obj = json.load(nf)
+          if not isinstance(nb_obj, dict) or "cells" not in nb_obj:
+              raise SystemExit("Invalid .ipynb JSON structure.")
+
+          # Prevent accidental hardcoded PATs inside committed notebook cells
+          nb_text_dump = json.dumps(nb_obj)
+          if re.search(r"\b(?:ghp|gho|ghu)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bKGAT_[A-Za-z0-9_-]{20,}\b", nb_text_dump):
+              raise SystemExit("Security abort: detected literal token pattern inside notebook JSON.")
+
+          shutil.copy2(nb_real, os.path.join(kn_stage, LOCKED_CODE_FILE))
+
+          use_ds = False
+          if ds_pushed or (attach_ds and dataset_exists()):
+              use_ds = True
+
+          meta = {
+              "id": LOCKED_KERNEL_SLUG,
+              "title": "apex_inference_v1",
+              "code_file": LOCKED_CODE_FILE,
+              "language": "python",
+              "kernel_type": "notebook",
+              "is_private": True,
+              "enable_gpu": (accel != "None"),
+              "enable_tpu": False,
+              "enable_internet": enable_net,
+              "keywords": ["gpu"] if accel != "None" else [],
+              "dataset_sources": [LOCKED_DATASET_SLUG] if use_ds else [],
+              "kernel_sources": [],
+              "competition_sources": [],
+              "model_sources": [],
+          }
+          if accel != "None":
+              meta["machine_shape"] = accel
+
+          with open(os.path.join(kn_stage, "kernel-metadata.json"), "w", encoding="utf-8") as mf:
+              json.dump(meta, mf, indent=2)
+
+          # Additive push: strictly appends a new version on grimm67123/apex-inference-v1
+          rc, push_out = run_kaggle(["kernels", "push", "-p", kn_stage], timeout=180, check=True)
+          print(f"[KERNEL-PUSH] {push_out.strip()}")
+
+          if wait_min == 0:
+              print("[ASYNC] Pushed additive version; wait_timeout_minutes=0 so exiting immediately.")
+              sys.exit(0)
+
+          deadline = time.time() + (wait_min * 60)
+          final_status = "UNKNOWN"
+          transient_errs = 0
+          time.sleep(15)
+          while time.time() < deadline:
+              rc, st_out = run_kaggle(["kernels", "status", LOCKED_KERNEL_SLUG], timeout=60)
+              if rc != 0:
+                  transient_errs += 1
+                  print(f"[POLL-WARN #{transient_errs}] status rc={rc}: {st_out.strip()}")
+                  if transient_errs >= 8:
+                      final_status = "POLL_FAILED"
+                      break
+                  time.sleep(20)
+                  continue
+              transient_errs = 0
+              low = st_out.lower()
+              elapsed_m = (wait_min * 60 - max(0.0, deadline - time.time())) / 60.0
+              print(f"[POLL {elapsed_m:5.1f}m] {st_out.strip()}", flush=True)
+              if "complete" in low and "incomplete" not in low:
+                  final_status = "COMPLETE"
+                  break
+              if "error" in low or "cancel" in low:
+                  final_status = "ERROR"
+                  break
+              time.sleep(30)
+          else:
+              final_status = "TIMEOUT"
+
+          parse_and_publish_outputs()
+          print(f"[FINAL-STATUS] {final_status}")
+          if final_status != "COMPLETE":
+              raise SystemExit(f"Kaggle notebook ended with status={final_status}")
+
+      - name: Upload Sanitized Text Reports & Logs ONLY
+        if: always() && (steps.validate.outputs.action == 'push_and_run' || steps.validate.outputs.action == 'fetch_output')
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaggle-apex-output-${{ steps.validate.outputs.run_label || 'run' }}
+          path: |
+            sanitized_kaggle_output/**/*.log
+            sanitized_kaggle_output/**/*.txt
+            sanitized_kaggle_output/**/*.json
+            sanitized_kaggle_output/**/*.csv
+            sanitized_kaggle_output/**/*.tsv
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Scrub Ephemeral Workspace & Credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "${GITHUB_WORKSPACE}/_priv_apex" "${GITHUB_WORKSPACE}/sanitized_kaggle_output" \
+                 "${RUNNER_TEMP}/kcfg" "${RUNNER_TEMP}/ds_stage" "${RUNNER_TEMP}/kn_stage" "${RUNNER_TEMP}/kout_raw" || true
