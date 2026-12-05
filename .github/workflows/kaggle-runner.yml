@@ -373,6 +373,12 @@ jobs:
                       check=True,
                   )
                   print(f"[INPUT-DATASET] Created private dataset {LOCKED_DATASET_SLUG} (rc={rc}): {out.strip()}")
+              # Wait briefly for Kaggle backend dataset indexing before referencing in kernel metadata
+              for _ in range(9):
+                  rc_s, st_s = run_kaggle(["datasets", "status", LOCKED_DATASET_SLUG], timeout=45)
+                  if rc_s == 0 and "ready" in st_s.lower():
+                      break
+                  time.sleep(5)
               return True
 
           def parse_and_publish_outputs():
@@ -434,12 +440,14 @@ jobs:
                   print(f"\n=== KAGGLE LOG ({fn}, {len(lines)} lines, showing tail <= 500) ===")
                   print("\n".join(lines[-500:]))
 
-              for fn in sorted(os.listdir(out_clean)):
-                  if fn.endswith((".txt", ".json")) and not fn.endswith(".log"):
-                      p = os.path.join(out_clean, fn)
-                      lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
-                      print(f"\n=== KAGGLE REPORT ({fn}, {len(lines)} lines, showing tail <= 600) ===")
-                      print("\n".join(lines[-600:]))
+              for root_c, _, files_c in os.walk(out_clean, followlinks=False):
+                  for fn in sorted(files_c):
+                      if fn.endswith((".txt", ".json")) and not fn.endswith(".log"):
+                          p = os.path.join(root_c, fn)
+                          rel_c = os.path.relpath(p, out_clean)
+                          lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
+                          print(f"\n=== KAGGLE REPORT ({rel_c}, {len(lines)} lines, showing tail <= 600) ===")
+                          print("\n".join(lines[-600:]))
 
           action = os.environ["ACTION"]
           nb_rel = os.environ["NB_REL"]
